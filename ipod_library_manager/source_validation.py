@@ -9,6 +9,7 @@ def version_markers(value):
     if re.search(r'\blive\b',annotations,re.I) or re.search(r'\blive\s+(?:at|in|from|on|album|concert)\b|(?:^|[-–—])\s*live\s*$|\bin concert\b|\b(?:coachella|wacken|hellfest|glastonbury|lollapalooza|soundboard|audience recording|taper|bootleg)\b',value,re.I):
         result.add('live')
     if re.search(r'\bunplugged\b',value,re.I):result.add('live')
+    if re.search(r'\blive[\s:,_-]+(?:crowd(?:[\s_-]+pov)?|pov)\b',value,re.I):result.add('live')
     for marker,pattern in {
         'performance':r'\b(?:playthrough|performance|rehearsal)\b',
         'session':r'\b(?:session|sessions)\b',
@@ -16,6 +17,7 @@ def version_markers(value):
         'remix':r'\bremix\b', 'cover':r'\bcover\b', 'karaoke':r'\bkaraoke\b',
         'instrumental':r'\binstrumental\b',
         'speed_changed':r'\b(?:slowed|nightcore|sped[ -]?up)\b',
+        'bass_boosted':r'\bbass[\s_-]*boost(?:ed)?\b',
         'surround':r'\b(?:surround|dolby|atmos|quadraphonic|downmix|8d)\b|\b[57][.]1\b',
         'alternate_arrangement':r'\b(?:chiptune|soundfonts?|midi|pokelyphia|pokeversion)\b|(?<!\d)8[ -]?bit\b',
     }.items():
@@ -52,7 +54,7 @@ def recording_rejection_reasons(track,title='',album='',description='',audio_cha
     if re.search(r'\b(?:5[.]1|7[.]1|surround sound|dolby atmos|8d audio)\b',description,re.I):found.add('surround')
     if re.search(r'\b(?:chiptune|soundfonts?|pokelyphia|pokeversion|midi arrangement)\b|(?<!\d)8[ -]?bit\b',description,re.I):found.add('alternate_arrangement')
     reasons=['unrequested '+m+' recording or mix' for m in sorted(found-wanted)]
-    for marker in (wanted if require_requested else set()) & {'live','acoustic','remix','cover','instrumental','speed_changed','surround','performance','session','karaoke','alternate_arrangement'}:
+    for marker in (wanted if require_requested else set()) & {'live','acoustic','remix','cover','instrumental','speed_changed','bass_boosted','surround','performance','session','karaoke','alternate_arrangement'}:
         if marker not in found:reasons.append('requested '+marker+' version is not identified')
     if audio_channels is not None and int(audio_channels)>2:reasons.append('multichannel source is not the requested stereo album audio')
     return reasons

@@ -9,6 +9,25 @@ from ipod_library_manager import progress_server as server
 
 
 class ProgressTests(unittest.TestCase):
+    def test_new_preparation_is_separate_and_does_not_expose_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d);new=base/'new-playlist-downloads';diag=new/'diagnostics';diag.mkdir(parents=True);(new/'mixed-library').mkdir()
+            payloads={diag/'new-batch-audit.json':{'tested':3,'expected':3,'actual_failures':0,'manifest':'/private/source'},diag/'fresh-source-quality-plan.json':{'entry_count':3,'counts':{'accepted':2,'review':1,'held':0}},new/'mixed-library/progress.json':{'completed':2,'total':2,'ALAC_count':1,'AAC_count':1},new/'mixed-library/final-verification.json':{'passed':True},diag/'native-import-status.json':{'state':'importing','pid':999999,'updated_at':time.time(),'imported':1,'expected':2,'stage':'Private name','tracks':{'secret':{}},'ready_for_device_sync':False},diag/'next-music-playlist-plan.json':{'unique_tracks':9,'bytes':100,'free_after_reserve_bytes':50,'tracks':{'private':{}}}}
+            for path,data in payloads.items():path.write_text(json.dumps(data))
+            with patch.object(server.os,'kill',return_value=None):result=server.new_preparation_status(base)
+            self.assertTrue(result['native']['running_verified']);self.assertTrue(result['verification_passed'])
+            self.assertFalse(result['device_copy_verified']);self.assertEqual(result['next_target']['unique_tracks'],9)
+            self.assertNotIn('private',json.dumps(result).lower());self.assertNotIn('secret',json.dumps(result))
+            payloads[diag/'native-import-status.json']['updated_at']=time.time()-1000
+            (diag/'native-import-status.json').write_text(json.dumps(payloads[diag/'native-import-status.json']))
+            with patch.object(server.os,'kill',return_value=None):self.assertFalse(server.new_preparation_status(base)['native']['running_verified'])
+
+    def test_empty_new_preparation_has_no_completion_claim(self):
+        with tempfile.TemporaryDirectory() as d:
+            result=server.new_preparation_status(Path(d))
+            self.assertFalse(result['configured']);self.assertFalse(result['verification_passed']);self.assertFalse(result['device_copy_verified'])
+
+
     def test_generic_organization_plan_is_not_tied_to_a_collection_count(self):
         with tempfile.TemporaryDirectory() as d:
             base=Path(d);diag=base/'diagnostics';diag.mkdir()

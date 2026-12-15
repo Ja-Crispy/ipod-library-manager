@@ -222,6 +222,32 @@ def new_acquisition_status(base):
             'note':'Isolated acquisition only. Existing references are availability records, not source-QC approval. New files are not added to the verified iPod collection.'}
 
 
+def new_preparation_status(base):
+    root=base/'new-playlist-downloads';diag=root/'diagnostics'
+    audit=read_json(diag/'new-batch-audit.json',{})
+    qc=read_json(diag/'fresh-source-quality-plan.json',{})
+    mixed=read_json(root/'mixed-library/progress.json',{})
+    verified=read_json(root/'mixed-library/final-verification.json',{})
+    native=read_json(diag/'native-import-status.json',{})
+    target=read_json(diag/'next-music-playlist-plan.json',{})
+    age=max(0,time.time()-native['updated_at']) if isinstance(native.get('updated_at'),(int,float)) else None
+    alive=False
+    if isinstance(native.get('pid'),int) and native['pid']>1:
+        try:os.kill(native['pid'],0);alive=True
+        except PermissionError:alive=True
+        except ProcessLookupError:pass
+    return {'configured':bool(audit or qc or mixed or native),
+            'audit':{k:audit.get(k) for k in ['state','tested','expected','mac_decoders_pass','actual_failures']},
+            'qc':{'state':qc.get('state'),'counts':qc.get('counts',{}),'total':qc.get('entry_count')},
+            'mixed':{k:mixed.get(k) for k in ['state','completed','total','ALAC_count','AAC_count','bytes']},
+            'verification_passed':verified.get('passed') is True,
+            'native':{**{k:native.get(k) for k in ['state','imported','expected','Music_stage_only','ready_for_device_sync']},
+                      'running_verified':native.get('state')=='importing' and alive and age is not None and age<=120},
+            'next_target':{k:target.get(k) for k in ['state','unique_tracks','protected_existing_tracks','new_tracks','bytes','free_after_reserve_bytes','fits_with_reserve']},
+            'device_copy_verified':False,
+            'note':'New preparation and Music staging are Mac-only. The verified device collection above is separate; these additions are not claimed on the iPod.'}
+
+
 def tracker_view(base,catalogs,downloaded,transfer,backup):
     diag=base/'diagnostics'
     qc=read_json(diag/'source-quality-plan.json',{})
@@ -270,7 +296,7 @@ def tracker_view(base,catalogs,downloaded,transfer,backup):
             'qc':{'accepted':counts.get('accepted',0),'review':counts.get('review',0),'held':counts.get('held',0),'total':len(qc.get('entries',{}))},
             'mixed':mixed,'active_profiles':{'alac':transfer.get('ALAC_tracks',imported.get('profiles',{}).get('alac')),
                                              'aac':transfer.get('AAC_320_tracks',imported.get('profiles',{}).get('aac'))},
-            'transfer':transfer_data,'future':future,'acquisition':acquisition,
+            'transfer':transfer_data,'future':future,'acquisition':acquisition,'preparation':new_preparation_status(base),
             'organization':{k:organization.get(k) for k in ['verified_current_unique_recordings','new3_summary','new3_union']},
             'dedup':{'exact_pcm_aliases':exact,'recording_id_aliases':recording,'total_aliases':exact+recording,
                      'source_playlist_memberships':memberships,'unique_source_ids':len(union),'overlapping_memberships':memberships-len(union),
