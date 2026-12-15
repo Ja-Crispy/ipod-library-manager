@@ -2,11 +2,20 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+import time
 
 from ipod_library_manager import progress_server as server
 
 
 class ProgressTests(unittest.TestCase):
+    def test_generic_organization_plan_is_not_tied_to_a_collection_count(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d);diag=base/'diagnostics';diag.mkdir()
+            (diag/'organization-plan.json').write_text(json.dumps({'verified_current_unique_recordings':7}))
+            view=server.tracker_view(base,[],set(),{}, {})
+            self.assertEqual(view['organization']['verified_current_unique_recordings'],7)
+
     def test_missing_data_directory_has_an_empty_readable_status(self):
         with tempfile.TemporaryDirectory() as d:
             missing=Path(d)/'new-collection'
@@ -14,6 +23,41 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(result['completed'],0)
             self.assertGreater(result['mac_free_bytes'],0)
             self.assertFalse(missing.exists())
+
+    def test_available_recordings_are_not_claimed_as_playlist_members(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d);(base/'playlists.txt').write_text('https://open.spotify.com/playlist/known\n')
+            rows=server.requested_collections(base,[{'id':'known','name':'A list','tracks':[{'id':'a'},{'id':'b'}]}],{'a','b'},{},{'a','b','custom'},True,{'A list':['custom']})
+            self.assertEqual(rows[0]['available_on_device_unique_recordings'],2)
+            self.assertEqual(rows[0]['selected_entries'],0)
+            self.assertEqual(rows[0]['device_verified_entries'],0)
+            self.assertEqual(rows[0]['current_playlist_total_entries'],1)
+
+    def test_isolated_acquisition_requires_fresh_status_and_live_pid(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d);new=base/'new-playlist-downloads';(new/'library').mkdir(parents=True)
+            (new/'library/new.m4a').write_bytes(b'new')
+            (new/'library/old.m4a').write_bytes(b'old')
+            (new/'library/manifest.json').write_text(json.dumps({'new':{'file':'new.m4a'},'old':{'file':'old.m4a','existing_reference':True,'availability_only':True}}))
+            observed={'state':'running','pid':999999,'updated_at':time.time(),'workers':4,'queued_new_ids':2,'existing_reference_ids':1}
+            (new/'acquisition-status.json').write_text(json.dumps(observed))
+            with patch.object(server.os,'kill',return_value=None):result=server.new_acquisition_status(base)
+            self.assertTrue(result['running_verified'])
+            self.assertEqual(result['new_files'],1)
+            self.assertEqual(result['_new_ids'],['new'])
+            observed['updated_at']=time.time()-1000;(new/'acquisition-status.json').write_text(json.dumps(observed))
+            with patch.object(server.os,'kill',return_value=None):stale=server.new_acquisition_status(base)
+            self.assertFalse(stale['running_verified'])
+            self.assertEqual(stale['state'],'observation_pending')
+
+    def test_current_verified_target_wins_over_older_import_cohort(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d);diag=base/'diagnostics';diag.mkdir();(base/'playlists.txt').write_text('https://open.spotify.com/playlist/known\n')
+            (diag/'mixed-final-playlist-targets.json').write_text(json.dumps({'unique_tracks':2,'tracks':{'a':{},'b':{}},'targets':[{'name':'List','canonical_ids':['a','b']}]}))
+            (diag/'mixed-mac-import-status.json').write_text(json.dumps({'tracks':{'a':{}}}))
+            v=server.tracker_view(base,[{'id':'known','name':'List','tracks':[{'id':'a'},{'id':'b'}]}],{'a','b'},{'state':'verified_complete','playlist_rows':2,'playlist_bytes':100},{})
+            self.assertEqual(v['requested_collections'][0]['device_verified_entries'],2)
+            self.assertTrue(v['transfer']['verified'])
 
     def test_followup_request_state_changes_without_exposing_proof_path(self):
         with tempfile.TemporaryDirectory() as d:

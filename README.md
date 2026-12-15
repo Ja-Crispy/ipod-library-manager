@@ -42,7 +42,7 @@ The profile planner uses explicit file genre tags, never artist guesses. FLAC/AL
 
 The native profile converter writes to a separate `mixed-library/` directory. Input-library, output and plan paths must not overlap. It preserves song tags and artwork while keeping the new encoder's own delay/gapless metadata. Silent diagnostics decode full files with FFmpeg and Apple's decoder; they do not play audio or use a microphone. Lossless comparisons require identical decoded PCM; lossy codecs permit decoder rounding and bounded padding differences, while retaining both hashes as diagnostics. A native repair candidate is optional (`audit --repair-attempts 1`) and never replaces its source.
 
-The tracker binds to loopback only. It reads local progress and has no device-write controls.
+The tracker binds to loopback only. It reads local progress and has no device-write controls. Its acquisition panel distinguishes a live worker with a fresh heartbeat from stale status and existing-file references. Playlist membership counts come from the matching selected target; a recording available elsewhere on the device is shown separately.
 
 ## Device transfer
 

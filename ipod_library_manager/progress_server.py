@@ -10,6 +10,7 @@ import json
 import re
 import shutil
 import time
+import os
 
 BASE = Path(__file__).resolve().parent
 from .config import data_root
@@ -104,7 +105,7 @@ def transfer_view(base,transfer):
     stale=max(0,now-observed) if isinstance(observed,(int,float)) else None
     key=(str(base.resolve()),transfer.get('playlist'),total,transfer.get('device_start_free_bytes'))
     samples=TRANSFER_SAMPLES.setdefault(key,deque(maxlen=180))
-    if isinstance(copied,(int,float)) and (not samples or now-samples[-1]['at']>=1):
+    if state=='copying' and isinstance(copied,(int,float)) and (not samples or now-samples[-1]['at']>=1):
         samples.append({'at':now,'bytes':max(0,copied)})
     rate=None;eta=None
     if state=='copying' and stale is not None and stale<=30 and len(samples)>=2:
@@ -121,7 +122,7 @@ def transfer_view(base,transfer):
             'verification_note':'Device files and playlist checks completed; physical playback is separate.' if verified else 'Disk-space progress is an estimate. Final file, tag and playlist checks follow copying.'}
 
 
-def requested_collections(base,catalogs,downloaded_ids,aliases,selected_ids,device_verified=False):
+def requested_collections(base,catalogs,downloaded_ids,aliases,selected_ids,device_verified=False,active_playlists=None):
     by_id={c.get('id'):c for c in catalogs if c.get('id')}
     labels=read_json(base/'playlist-labels.json',{})
     if 'labels' in labels:labels=labels['labels']
@@ -138,13 +139,16 @@ def requested_collections(base,catalogs,downloaded_ids,aliases,selected_ids,devi
         if isinstance(label,dict):label=label.get('name')
         tracks=catalog.get('tracks',[]) if catalog else []
         canonical=[aliases.get(t.get('id'),t.get('id')) for t in tracks]
-        selected=sum(i in selected_ids for i in canonical) if catalog else None
+        actual=(active_playlists or {}).get(catalog.get('name') if catalog else label or '',[]) if active_playlists is not None else None
+        selected=(sum(i in set(canonical) for i in actual) if actual is not None else sum(i in selected_ids for i in canonical)) if catalog else None
         rows.append({'id':identifier,'url':url,'name':catalog.get('name') if catalog else label or 'Playlist awaiting access',
                      'name_confirmed':bool(catalog or label),'resolved':catalog is not None,
                      'source_tracks':len(tracks) if catalog else None,
                      'source_unique_tracks':len({t.get('id') for t in tracks}) if catalog else None,
                      'downloaded_entries':sum(t.get('id') in downloaded_ids for t in tracks) if catalog else None,
-                     'selected_entries':selected,'selected_unique_recordings':len({i for i in canonical if i in selected_ids}) if catalog else None,
+                     'selected_entries':selected,'selected_unique_recordings':len(set(canonical)&set(actual)) if catalog and actual is not None else len({i for i in canonical if i in selected_ids}) if catalog else None,
+                     'available_on_device_unique_recordings':len(set(canonical)&selected_ids) if catalog and device_verified else None,
+                     'current_playlist_total_entries':len(actual) if actual is not None else None,
                      'device_verified_entries':selected if device_verified and catalog else None,
                      'unavailable_entries':len(catalog.get('unavailable',[])) if catalog else None,
                      'status':'track_list_resolved' if catalog else 'needs_playlist_access',
@@ -152,7 +156,7 @@ def requested_collections(base,catalogs,downloaded_ids,aliases,selected_ids,devi
     return rows
 
 
-def future_work(base,selected_ids=None):
+def future_work(base,selected_ids=None,device_verified=False):
     selected_ids=selected_ids or set()
     future={}
     for folder in ['rnb-replacements','current-song-replacements','replacements-v2']:
@@ -164,7 +168,8 @@ def future_work(base,selected_ids=None):
                                 'artist':row.get('artist'),'state':state,
                                 'candidate_ready':state=='future_candidate_ready','group':folder,
                                 'candidate_in_active_transfer':False,
-                                'recording_already_selected':identifier in selected_ids}
+                                'recording_already_selected':identifier in selected_ids,
+                                'recording_in_verified_collection':device_verified and identifier in selected_ids}
     request_records=read_json(base/'diagnostics/new-track-requests.json',{}).get('tracks',{})
     requests=[]
     for p in sorted((base/'diagnostics').glob('new-track-*.json')):
@@ -173,17 +178,48 @@ def future_work(base,selected_ids=None):
         requested=request_records.get(row['id'],{})
         requests.append({'id':row['id'],'title':row.get('name','Requested track'),
                          'artist':'; '.join(a.get('name','') for a in row.get('artists',[])),
-                         'state':requested.get('state','metadata_found'),
+                         'state':'verified_on_device' if device_verified and row['id'] in selected_ids else requested.get('state','metadata_found'),
                          'prepared':requested.get('prepared') is True,
                          'profile':requested.get('profile'),
                          'duration_note':requested.get('duration_note'),
                          'source_label':requested.get('source'),
                          'has_preparation_proof':bool(requested.get('proof')),
                          'requested_playlists':requested.get('requested_playlists',[]),
-                         'in_current_target':requested.get('in_current_target') is True})
+                         'in_current_target':row['id'] in selected_ids or requested.get('in_current_target') is True})
     return {'items':list(future.values()),'candidate_files_ready':sum(r['candidate_ready'] for r in future.values()),
             'needs_review_or_source':sum(not r['candidate_ready'] for r in future.values()),'new_requests':requests,
-            'note':'Future candidates and new requests are not included in the active transfer until separately reviewed and selected.'}
+            'note':'Candidate history is separate from active-file verification. Recordings already in the verified collection are labeled explicitly; new candidates are not imported automatically.'}
+
+
+def new_acquisition_status(base):
+    root=base/'new-playlist-downloads'
+    observed=read_json(root/'acquisition-status.json',{})
+    if not observed:return {'configured':False,'state':'not_started','running_verified':False,'new_files':0,'_new_ids':[]}
+    now=time.time();updated=observed.get('updated_at');age=max(0,now-updated) if isinstance(updated,(int,float)) else None
+    pid=observed.get('pid');alive=False
+    if isinstance(pid,int) and pid>1:
+        try:os.kill(pid,0);alive=True
+        except PermissionError:alive=True  # Process exists, but signal permission is restricted.
+        except ProcessLookupError:pass
+    running=observed.get('state')=='running' and alive and age is not None and age<=120
+    queue=read_json(root/'retry-queue.json',{}).get('tracks',{})
+    counts=dict(Counter(r.get('status','unknown') for r in queue.values())) or observed.get('queue_counts',{})
+    files=read_json(root/'library/manifest.json',{})
+    fresh=[]
+    for identifier,row in files.items():
+        if row.get('existing_reference') or row.get('availability_only'):continue
+        raw=row.get('file')
+        if not raw:continue
+        path=Path(raw) if Path(raw).is_absolute() else root/'library'/raw
+        if path.is_file():fresh.append({'id':identifier,'title':row.get('track',{}).get('name',identifier)})
+    state='running' if running else observed.get('state','unknown')
+    if state=='running' and not running:state='observation_pending'
+    return {'configured':True,'state':state,'running_verified':running,'pid':pid,'pid_alive':alive,
+            'observation_age_seconds':age,'workers':observed.get('workers'),'new_ids_queued':observed.get('queued_new_ids'),
+            'existing_availability_references':observed.get('existing_reference_ids'),
+            'new_files':len(fresh),'_new_ids':[r['id'] for r in fresh],'recent_new_files':fresh[-4:][::-1],
+            'queue_counts':counts,'all_terminal':observed.get('all_terminal') is True,
+            'note':'Isolated acquisition only. Existing references are availability records, not source-QC approval. New files are not added to the verified iPod collection.'}
 
 
 def tracker_view(base,catalogs,downloaded,transfer,backup):
@@ -194,12 +230,22 @@ def tracker_view(base,catalogs,downloaded,transfer,backup):
     imported=read_json(diag/'mixed-mac-import-status.json',{})
     plan=read_json(diag/'mixed-playlist-plan.json',{})
     aliases=plan.get('effective_alias_to_canonical') or plan.get('alias_to_canonical',{})
-    selected=set(imported.get('tracks',{}))
+    active_targets=read_json(diag/'mixed-final-playlist-targets.json',{})
+    selected=set(active_targets.get('tracks',{})) if active_targets.get('unique_tracks')==transfer.get('playlist_rows') else set(imported.get('tracks',{}))
     if transfer.get('playlist_rows') is not None and len(selected)!=transfer['playlist_rows']:
         selected=set()  # Do not use a different cohort to label active playlist coverage.
     transfer_data=transfer_view(base,transfer)
-    requested=requested_collections(base,catalogs,downloaded,aliases,selected,transfer_data['verified'])
+    acquisition=new_acquisition_status(base)
+    downloaded=downloaded|set(acquisition.pop('_new_ids',[]))
+    downloaded|=selected
+    active_playlists={p['name']:p.get('canonical_ids',[]) for p in active_targets.get('targets',[])} if set(active_targets.get('tracks',{}))==selected else None
+    requested=requested_collections(base,catalogs,downloaded,aliases,selected,transfer_data['verified'],active_playlists)
     union={t.get('id') for c in catalogs for t in c.get('tracks',[])}
+    organization_path=diag/'organization-plan.json'
+    if not organization_path.is_file():
+        candidates=sorted(diag.glob('organization-plan-*.json'),key=lambda p:p.stat().st_mtime,reverse=True)
+        organization_path=candidates[0] if candidates else organization_path
+    organization=read_json(organization_path,{})
     memberships=sum(len(c.get('tracks',[])) for c in catalogs)
     overlap=[]
     resolved=[r for r in requested if r['resolved']]
@@ -211,22 +257,25 @@ def tracker_view(base,catalogs,downloaded,transfer,backup):
     audit=read_json(diag/'mac-ready-audit-loop-status.json',{}) or read_json(diag/'mac-ready-audit.json',{})
     mac_checked=audit.get('cohort_entries',audit.get('tested'))
     original=read_json((BACKUP_ROOT or base.parent/'ipod-backup')/'catalog-report.json',{})
-    future=future_work(base,selected)
+    future=future_work(base,selected,transfer_data['verified'])
     known_names={r['name'].strip().casefold() for r in requested if r['name_confirmed']}
     unmatched_names=sorted({r['name'] for item in future['new_requests'] for r in item.get('requested_playlists',[]) if r.get('name') and r['name'].strip().casefold() not in known_names})
     return {'requested_collections':requested,'request_count':len(requested),'resolved_request_count':sum(r['resolved'] for r in requested),
             'unmatched_named_requests':unmatched_names,
             'pipeline':[
-                {'key':'download','label':'Downloaded','count':len(downloaded),'total':len(union), 'unit':'source files','note':f'{max(0,len(union)-len(downloaded)):,} source IDs still unavailable'},
-                {'key':'qc','label':'Source review','count':counts.get('accepted'),'total':len(qc.get('entries',{})) or None,'unit':'accepted sources','note':f"{counts.get('review',0):,} review · {counts.get('held',0):,} held"},
+                {'key':'download','label':'Downloaded','count':len(downloaded&union),'total':len(union), 'unit':'available source IDs','note':f'{len(union-downloaded):,} catalog IDs not yet available locally'},
+                {'key':'qc','label':'Frozen source review','count':counts.get('accepted'),'total':len(qc.get('entries',{})) or None,'unit':'accepted sources','note':f"{counts.get('review',0):,} review · {counts.get('held',0):,} held; new acquisition separate"},
                 {'key':'mixed','label':'Mixed library','count':mixed.get('completed'),'total':mixed.get('total'),'unit':'staged recordings','note':'Includes files not approved for transfer'},
                 {'key':'transfer','label':'Selected for iPod','count':transfer.get('playlist_rows'),'total':transfer.get('playlist_rows'),'unit':'confirmed recordings','note':'Copy and device verification shown separately'}],
             'qc':{'accepted':counts.get('accepted',0),'review':counts.get('review',0),'held':counts.get('held',0),'total':len(qc.get('entries',{}))},
             'mixed':mixed,'active_profiles':{'alac':transfer.get('ALAC_tracks',imported.get('profiles',{}).get('alac')),
                                              'aac':transfer.get('AAC_320_tracks',imported.get('profiles',{}).get('aac'))},
-            'transfer':transfer_data,'future':future,
+            'transfer':transfer_data,'future':future,'acquisition':acquisition,
+            'organization':{k:organization.get(k) for k in ['verified_current_unique_recordings','new3_summary','new3_union']},
             'dedup':{'exact_pcm_aliases':exact,'recording_id_aliases':recording,'total_aliases':exact+recording,
                      'source_playlist_memberships':memberships,'unique_source_ids':len(union),'overlapping_memberships':memberships-len(union),
+                     'duplicate_rows_within_lists':memberships-sum(len(s) for s in catalog_sets.values()),
+                     'cross_playlist_overlaps':sum(len(s) for s in catalog_sets.values())-len(union),
                      'matrix':overlap,'labels':[r['name'] for r in resolved]},
             'checks':{'mac_decoder_checked':mac_checked,'mac_decoder_passes':audit.get('mac_decoders_pass'),
                       'source_authentication':'Metadata/source review is separate from decoder checks.',
